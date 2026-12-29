@@ -58,6 +58,10 @@ def save_message(msg: Message, business_connection_id: str):
         file_id = msg.voice.file_id
     elif msg.audio:
         file_id = msg.audio.file_id
+    elif msg.video_note:
+        file_id = msg.video_note.file_id
+    elif msg.animation:
+        file_id = msg.animation.file_id
 
     conn.execute("""
         INSERT OR REPLACE INTO messages
@@ -80,27 +84,28 @@ def save_message(msg: Message, business_connection_id: str):
     conn.close()
 
 
-def get_message(business_connection_id: str, chat_id: int, message_id: int):
+def get_messages(business_connection_id: str, chat_id: int, message_ids: list[int]):
     conn = sqlite3.connect(DB_PATH)
-    row = conn.execute("""
+    placeholders = ",".join("?" * len(message_ids))
+    rows = conn.execute(f"""
         SELECT message_id, sender_name, sender_id, content_type, text, caption, file_id, date
         FROM messages
-        WHERE business_connection_id = ? AND chat_id = ? AND message_id = ?
-    """, (business_connection_id, chat_id, message_id)).fetchone()
+        WHERE business_connection_id = ? AND chat_id = ? AND message_id IN ({placeholders})
+    """, [business_connection_id, chat_id] + message_ids).fetchall()
     conn.close()
-    return row
+    return rows
 
 
-# 1. Кэшировать все входящие сообщения
+# 1. Кэшируем входящие business-сообщения
 @router.business_message()
 async def handle_business_message(msg: Message):
     if msg.business_connection_id:
         save_message(msg, msg.business_connection_id)
 
 
-# 2. Ответ на сообщение → извлечь и отправить владельцу
+# 2. Сохранение по реплаю (включая временные медиа)
 @router.business_message(F.reply_to_message)
-async def handle_reply(msg: Message):
+async def handle_reply_to_save(msg: Message):
     if not msg.business_connection_id:
         return
 
@@ -108,67 +113,60 @@ async def handle_reply(msg: Message):
     if not replied:
         return
 
-    row = get_message(
-        msg.business_connection_id,
-        replied.chat.id,
-        replied.message_id
-    )
+    file_id = None
+    media_type = None
 
-    if not row:
+    if replied.photo:
+        file_id = replied.photo[-1].file_id
+        media_type = "photo"
+    elif replied.video:
+        file_id = replied.video.file_id
+        media_type = "video"
+    elif replied.voice:
+        file_id = replied.voice.file_id
+        media_type = "voice"
+    elif replied.video_note:
+        file_id = replied.video_note.file_id
+        media_type = "video_note"
+    elif replied.animation:
+        file_id = replied.animation.file_id
+        media_type = "animation"
+    elif replied.document:
+        file_id = replied.document.file_id
+        media_type = "document"
+
+    if not file_id:
         await bot.send_message(
             OWNER_ID,
-            f"⚠️ Вы ответили на сообщение, но в базе его нет.\n"
-            f"message_id: {replied.message_id}"
+            f"📌 Вы ответили на сообщение (ID: {replied.message_id}), но в нём нет медиа."
         )
         return
 
-    msg_id, sender_name, sender_id, content_type, text, caption, file_id, date = row
-    ts = datetime.fromtimestamp(date).strftime("%Y-%m-%d %H:%M:%S") if date else "неизвестно"
-
-    report = (
-        f"📌 *Сообщение, на которое вы ответили*\n"
-        f"Отправитель: {sender_name} (ID: {sender_id})\n"
-        f"Время: {ts}\n"
-        f"Тип: {content_type}\n"
-    )
-    if text:
-        report += f"\nТекст:\n{text}"
-    if caption:
-        report += f"\nПодпись: {caption}"
-
-    await bot.send_message(OWNER_ID, report, parse_mode="Markdown")
-
-    if file_id:
-        try:
-            if content_type == "photo":
-                await bot.send_photo(OWNER_ID, file_id)
-            elif content_type == "video":
-                await bot.send_video(OWNER_ID, file_id)
-            elif content_type == "voice":
-                await bot.send_voice(OWNER_ID, file_id)
-            elif content_type == "audio":
-                await bot.send_audio(OWNER_ID, file_id)
-            elif content_type == "document":
-                await bot.send_document(OWNER_ID, file_id)
-        except Exception as e:
-            await bot.send_message(OWNER_ID, f"(не удалось переслать медиа: {e})")
+    try:
+        if media_type == "photo":
+            await bot.send_photo(OWNER_ID, file_id, caption=f"📸 Сохранено по реплаю (ID: {replied.message_id})")
+        elif media_type == "video":
+            await bot.send_video(OWNER_ID, file_id, caption=f"🎬 Сохранено по реплаю (ID: {replied.message_id})")
+        elif media_type == "voice":
+            await bot.send_voice(OWNER_ID, file_id, caption=f"🎤 Сохранено по реплаю (ID: {replied.message_id})")
+        elif media_type == "video_note":
+            await bot.send_video_note(OWNER_ID, file_id)
+        elif media_type == "animation":
+            await bot.send_animation(OWNER_ID, file_id, caption=f"🎞 Сохранено по реплаю (ID: {replied.message_id})")
+        elif media_type == "document":
+            await bot.send_document(OWNER_ID, file_id, caption=f"📎 Сохранено по реплаю (ID: {replied.message_id})")
+    except Exception as e:
+        await bot.send_message(OWNER_ID, f"⚠️ Не удалось сохранить медиа: {e}")
 
 
-# 3. Обработка удаления (как раньше)
+# 3. Обработка удаления
 @router.deleted_business_messages()
 async def handle_deleted(event: BusinessMessagesDeleted):
     conn_id = event.business_connection_id
     chat_id = event.chat.id
     ids = event.message_ids
 
-    conn = sqlite3.connect(DB_PATH)
-    placeholders = ",".join("?" * len(ids))
-    rows = conn.execute(f"""
-        SELECT message_id, sender_name, sender_id, content_type, text, caption, file_id, date
-        FROM messages
-        WHERE business_connection_id = ? AND chat_id = ? AND message_id IN ({placeholders})
-    """, [conn_id, chat_id] + ids).fetchall()
-    conn.close()
+    rows = get_messages(conn_id, chat_id, ids)
 
     if not rows:
         await bot.send_message(
@@ -198,6 +196,10 @@ async def handle_deleted(event: BusinessMessagesDeleted):
                     await bot.send_audio(OWNER_ID, file_id)
                 elif content_type == "document":
                     await bot.send_document(OWNER_ID, file_id)
+                elif content_type == "video_note":
+                    await bot.send_video_note(OWNER_ID, file_id)
+                elif content_type == "animation":
+                    await bot.send_animation(OWNER_ID, file_id)
             except Exception as e:
                 await bot.send_message(OWNER_ID, f"(ошибка: {e})")
 
