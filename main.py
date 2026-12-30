@@ -5,7 +5,7 @@ import time
 from datetime import datetime
 
 from aiogram import Bot, Dispatcher, Router
-from aiogram.types import Message, BusinessMessagesDeleted, ReplyParameters
+from aiogram.types import Message, BusinessMessagesDeleted
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -23,8 +23,6 @@ MEDIA_DIR = "media"
 os.makedirs(MEDIA_DIR, exist_ok=True)
 
 
-# ---------- БАЗА ДАННЫХ ----------
-
 def init_db():
     conn = sqlite3.connect(DB_PATH)
     conn.execute("""
@@ -40,32 +38,37 @@ def init_db():
             file_id TEXT,
             local_path TEXT,
             reply_to_message_id INTEGER,
+            is_ephemeral INTEGER DEFAULT 0,
             date INTEGER,
             PRIMARY KEY (business_connection_id, chat_id, message_id)
         )
     """)
     cols = [r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()]
-    if "local_path" not in cols:
-        conn.execute("ALTER TABLE messages ADD COLUMN local_path TEXT")
-    if "reply_to_message_id" not in cols:
-        conn.execute("ALTER TABLE messages ADD COLUMN reply_to_message_id INTEGER")
+    for col in ("local_path", "reply_to_message_id", "is_ephemeral"):
+        if col not in cols:
+            if col == "local_path":
+                conn.execute("ALTER TABLE messages ADD COLUMN local_path TEXT")
+            elif col == "reply_to_message_id":
+                conn.execute("ALTER TABLE messages ADD COLUMN reply_to_message_id INTEGER")
+            else:
+                conn.execute("ALTER TABLE messages ADD COLUMN is_ephemeral INTEGER DEFAULT 0")
     conn.commit()
     conn.close()
 
 
 def save_message_db(
     business_connection_id, chat_id, message_id, sender_name, sender_id,
-    content_type, text, caption, file_id, local_path, reply_to_message_id, date
+    content_type, text, caption, file_id, local_path, reply_to_message_id, is_ephemeral, date
 ):
     conn = sqlite3.connect(DB_PATH)
     conn.execute("""
         INSERT OR REPLACE INTO messages
         (business_connection_id, chat_id, message_id, sender_name, sender_id,
-         content_type, text, caption, file_id, local_path, reply_to_message_id, date)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         content_type, text, caption, file_id, local_path, reply_to_message_id, is_ephemeral, date)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
         business_connection_id, chat_id, message_id, sender_name, sender_id,
-        content_type, text, caption, file_id, local_path, reply_to_message_id, date
+        content_type, text, caption, file_id, local_path, reply_to_message_id, is_ephemeral, date
     ))
     conn.commit()
     conn.close()
@@ -75,7 +78,7 @@ def get_message_by_id(business_connection_id, chat_id, message_id):
     conn = sqlite3.connect(DB_PATH)
     row = conn.execute("""
         SELECT message_id, sender_name, sender_id, content_type, text, caption,
-               file_id, local_path, date
+               file_id, local_path, is_ephemeral, date
         FROM messages
         WHERE business_connection_id = ? AND chat_id = ? AND message_id = ?
     """, (business_connection_id, chat_id, message_id)).fetchone()
@@ -88,15 +91,13 @@ def get_messages_batch(business_connection_id, chat_id, ids):
     placeholders = ",".join("?" * len(ids))
     rows = conn.execute(f"""
         SELECT message_id, sender_name, sender_id, content_type, text, caption,
-               file_id, local_path, date
+               file_id, local_path, is_ephemeral, date
         FROM messages
         WHERE business_connection_id = ? AND chat_id = ? AND message_id IN ({placeholders})
     """, [business_connection_id, chat_id] + ids).fetchall()
     conn.close()
     return rows
 
-
-# ---------- МЕДИА ----------
 
 def extract_media(msg: Message):
     if msg.photo:
@@ -167,9 +168,16 @@ async def send_media_to_owner(content_type, file_id, local_path, caption):
         return False
 
 
-# ---------- ОБРАБОТЧИКИ ----------
+def is_ephemeral_message(msg: Message, file_id) -> int:
+    if getattr(msg, "has_protected_content", False):
+        return 1
+    if getattr(msg, "has_media_spoiler", False):
+        return 1
+    if msg.content_type and msg.content_type.value in ("photo", "video", "video_note", "animation") and not file_id:
+        return 1
+    return 0
 
-# 1. Кэшируем все входящие Business-сообщения
+
 @router.business_message()
 async def handle_business_message(msg: Message):
     if not msg.business_connection_id:
@@ -180,6 +188,7 @@ async def handle_business_message(msg: Message):
     sender_id = sender.id if sender else 0
 
     file_id, content_type = extract_media(msg)
+    ephemeral = is_ephemeral_message(msg, file_id)
 
     local_path = None
     if file_id and content_type:
@@ -187,7 +196,9 @@ async def handle_business_message(msg: Message):
 
     reply_to_id = msg.reply_to_message.message_id if msg.reply_to_message else None
 
-    print(f"[business_message] id={msg.message_id} text={msg.text!r} content={content_type} reply_to={reply_to_id}")
+    print(f"[business_message] id={msg.message_id} type={content_type or msg.content_type} "
+          f"ephemeral={ephemeral} file_id={'yes' if file_id else 'no'} local={'yes' if local_path else 'no'} "
+          f"reply_to={reply_to_id}")
 
     save_message_db(
         business_connection_id=msg.business_connection_id,
@@ -201,10 +212,10 @@ async def handle_business_message(msg: Message):
         file_id=file_id,
         local_path=local_path,
         reply_to_message_id=reply_to_id,
+        is_ephemeral=ephemeral,
         date=int(msg.date.timestamp()) if msg.date else int(time.time()),
     )
 
-    # 2. Если это ответ (reply) — пытаемся сохранить и отправить медиа
     if msg.reply_to_message:
         await process_reply(msg)
 
@@ -215,36 +226,32 @@ async def process_reply(msg: Message):
         return
 
     target_id = replied.message_id
-    file_id, content_type = extract_media(replied)
-    local_path = None
-
-    print(f"[reply] target_id={target_id} direct_file={content_type}")
 
     row = get_message_by_id(msg.business_connection_id, msg.chat.id, target_id)
-    if row:
-        _, _, _, db_type, text, caption, db_file_id, db_local_path, date = row
-        if not file_id:
-            file_id, content_type = db_file_id, db_type
-        local_path = db_local_path
-        print(f"[reply] db row found: type={db_type} local={db_local_path}")
-    else:
-        print(f"[reply] db row NOT found for {target_id}")
-
-    if not file_id and not local_path:
-        await bot.send_message(
-            OWNER_ID,
-            f"📌 Вы ответили на сообщение (ID: {target_id}), но медиа в нём нет или оно не найдено."
-        )
+    if not row:
+        print(f"[reply] row not found for {target_id}, skip")
         return
 
-    caption = f"📸 Сохранено по реплаю (ID: {target_id})"
-    ok = await send_media_to_owner(content_type, file_id, local_path, caption)
+    _, _, _, db_type, text, caption, db_file_id, db_local_path, is_ephemeral, _ = row
+
+    # Только временные сообщения
+    if not is_ephemeral:
+        print(f"[reply] id={target_id} не временное, пропускаем")
+        return
+
+    # Берём локальную копию (как SaveMod), если нет — file_id
+    if db_local_path and os.path.exists(db_local_path):
+        ok = await send_media_to_owner(db_type, None, db_local_path, f"📸 Временное сохранено (ID: {target_id})")
+    elif db_file_id:
+        ok = await send_media_to_owner(db_type, db_file_id, None, f"📸 Временное сохранено (ID: {target_id})")
+    else:
+        await bot.send_message(OWNER_ID, f"⚠️ Временное сообщение (ID: {target_id}), но файл недоступен.")
+        return
 
     if not ok:
-        await bot.send_message(OWNER_ID, f"⚠️ Медиа не удалось скачать (возможно, уже сгорело).")
+        await bot.send_message(OWNER_ID, f"⚠️ Не удалось отправить временное медиа (ID: {target_id}).")
 
 
-# 3. Удаление сообщений
 @router.deleted_business_messages()
 async def handle_deleted(event: BusinessMessagesDeleted):
     conn_id = event.business_connection_id
@@ -256,13 +263,12 @@ async def handle_deleted(event: BusinessMessagesDeleted):
     if not rows:
         await bot.send_message(
             OWNER_ID,
-            f"⚠️ Событие удаления, но в базе записей нет.\n"
-            f"chat_id: {chat_id}\nmessage_ids: {ids}"
+            f"⚠️ Событие удаления, но в базе записей нет.\nchat_id: {chat_id}\nmessage_ids: {ids}"
         )
         return
 
     for row in rows:
-        message_id, sender_name, sender_id, content_type, text, caption, file_id, local_path, date = row
+        message_id, sender_name, sender_id, content_type, text, caption, file_id, local_path, is_ephemeral, date = row
         ts = datetime.fromtimestamp(date).strftime("%Y-%m-%d %H:%M:%S") if date else "неизвестно"
 
         report = (
@@ -281,8 +287,6 @@ async def handle_deleted(event: BusinessMessagesDeleted):
         if content_type in ("photo", "video", "voice", "video_note", "animation", "document", "audio"):
             await send_media_to_owner(content_type, file_id, local_path, caption=f"📎 ID: {message_id}")
 
-
-# ---------- ЗАПУСК ----------
 
 async def main():
     init_db()
