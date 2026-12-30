@@ -5,7 +5,7 @@ import time
 from datetime import datetime
 
 from aiogram import Bot, Dispatcher, Router, F
-from aiogram.types import Message, BusinessMessagesDeleted
+from aiogram.types import Message, BusinessMessagesDeleted, ReplyParameters
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -44,7 +44,6 @@ def init_db():
             PRIMARY KEY (business_connection_id, chat_id, message_id)
         )
     """)
-    # Миграция: если таблица уже была создана старой версией, добавим новые колонки
     cols = [r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()]
     if "local_path" not in cols:
         conn.execute("ALTER TABLE messages ADD COLUMN local_path TEXT")
@@ -55,18 +54,8 @@ def init_db():
 
 
 def save_message_db(
-    business_connection_id: str,
-    chat_id: int,
-    message_id: int,
-    sender_name: str,
-    sender_id: int,
-    content_type: str | None,
-    text: str | None,
-    caption: str | None,
-    file_id: str | None,
-    local_path: str | None,
-    reply_to_message_id: int | None,
-    date: int,
+    business_connection_id, chat_id, message_id, sender_name, sender_id,
+    content_type, text, caption, file_id, local_path, reply_to_message_id, date
 ):
     conn = sqlite3.connect(DB_PATH)
     conn.execute("""
@@ -82,7 +71,7 @@ def save_message_db(
     conn.close()
 
 
-def get_message_by_id(business_connection_id: str, chat_id: int, message_id: int):
+def get_message_by_id(business_connection_id, chat_id, message_id):
     conn = sqlite3.connect(DB_PATH)
     row = conn.execute("""
         SELECT message_id, sender_name, sender_id, content_type, text, caption,
@@ -94,7 +83,7 @@ def get_message_by_id(business_connection_id: str, chat_id: int, message_id: int
     return row
 
 
-def get_messages_batch(business_connection_id: str, chat_id: int, ids: list[int]):
+def get_messages_batch(business_connection_id, chat_id, ids):
     conn = sqlite3.connect(DB_PATH)
     placeholders = ",".join("?" * len(ids))
     rows = conn.execute(f"""
@@ -107,10 +96,9 @@ def get_messages_batch(business_connection_id: str, chat_id: int, ids: list[int]
     return rows
 
 
-# ---------- ХЕЛПЕРЫ ДЛЯ МЕДИА ----------
+# ---------- МЕДИА ----------
 
 def extract_media(msg: Message):
-    """Возвращает (file_id, content_type) или (None, None)."""
     if msg.photo:
         return msg.photo[-1].file_id, "photo"
     if msg.video:
@@ -128,8 +116,7 @@ def extract_media(msg: Message):
     return None, None
 
 
-async def download_media(file_id: str, chat_id: int, message_id: int, content_type: str) -> str | None:
-    """Скачивает медиа локально. Возвращает путь или None при ошибке."""
+async def download_media(file_id, chat_id, message_id, content_type):
     try:
         ext = {
             "photo": "jpg",
@@ -148,8 +135,7 @@ async def download_media(file_id: str, chat_id: int, message_id: int, content_ty
         return None
 
 
-async def send_media_to_owner(content_type: str, file_id: str | None, local_path: str | None, caption: str):
-    """Отправляет медиа владельцу: сначала пробует локальный файл, потом file_id."""
+async def send_media_to_owner(content_type, file_id, local_path, caption):
     source = local_path if (local_path and os.path.exists(local_path)) else file_id
     if not source:
         return False
@@ -173,7 +159,6 @@ async def send_media_to_owner(content_type: str, file_id: str | None, local_path
         return True
     except Exception as e:
         print(f"[send_media_to_owner] error: {e}")
-        # Если локальный файл не сработал, пробуем file_id
         if local_path and os.path.exists(local_path) and file_id:
             try:
                 return await send_media_to_owner(content_type, file_id, None, caption)
@@ -184,7 +169,7 @@ async def send_media_to_owner(content_type: str, file_id: str | None, local_path
 
 # ---------- ОБРАБОТЧИКИ ----------
 
-# 1. Кэшируем каждое входящее Business-сообщение (текст + медиа)
+# 1. Кэшируем все входящие Business-сообщения
 @router.business_message()
 async def handle_business_message(msg: Message):
     if not msg.business_connection_id:
@@ -198,9 +183,7 @@ async def handle_business_message(msg: Message):
 
     local_path = None
     if file_id and content_type:
-        local_path = await download_media(
-            file_id, msg.chat.id, msg.message_id, content_type
-        )
+        local_path = await download_media(file_id, msg.chat.id, msg.message_id, content_type)
 
     reply_to_id = msg.reply_to_message.message_id if msg.reply_to_message else None
 
@@ -220,10 +203,7 @@ async def handle_business_message(msg: Message):
     )
 
 
-# 2. Реплай: ищем сообщение, на которое ответили, в БД
-# В Business-сообщениях Telegram часто НЕ отдаёт reply_to_message,
-# поэтому используем reply_to_message, если он есть, а иначе — не сработаем,
-# но дополнительно проверяем всю историю по reply_to_message_id.
+# 2. Реплай на любое сообщение → пытаемся достать и отправить медиа
 @router.business_message(F.reply_to_message)
 async def handle_reply_to_save(msg: Message):
     if not msg.business_connection_id:
@@ -234,37 +214,46 @@ async def handle_reply_to_save(msg: Message):
         return
 
     target_id = replied.message_id
+    file_id = None
+    content_type = None
+    local_path = None
 
-    row = get_message_by_id(msg.business_connection_id, msg.chat.id, target_id)
+    # Сначала пробуем достать из reply_to_message напрямую (может сработать для view-once до открытия)
+    if replied:
+        file_id, content_type = extract_media(replied)
+        if file_id:
+            print(f"[reply] file found in reply_to_message: {content_type}")
 
-    if not row:
+    # Если не получилось — ищем в БД
+    if not file_id:
+        row = get_message_by_id(msg.business_connection_id, msg.chat.id, target_id)
+        if row:
+            message_id, sender_name, sender_id, content_type, text, caption, file_id, local_path, date = row
+            print(f"[reply] file found in DB: {content_type}")
+        else:
+            await bot.send_message(
+                OWNER_ID,
+                f"⚠️ Вы ответили на сообщение (ID: {target_id}), но в базе его нет.\n"
+                f"Возможно, оно было отправлено до запуска бота или уже удалено."
+            )
+            return
+    else:
+        row = get_message_by_id(msg.business_connection_id, msg.chat.id, target_id)
+        if row:
+            _, _, _, _, _, _, _, local_path, _ = row
+
+    if not file_id and not local_path:
         await bot.send_message(
             OWNER_ID,
-            f"⚠️ Вы ответили на сообщение (ID: {target_id}), но в базе его нет.\n"
-            f"Возможно, оно было отправлено до запуска бота или уже удалено."
+            f"📌 Вы ответили на сообщение (ID: {target_id}), но в нём нет медиа."
         )
         return
 
-    message_id, sender_name, sender_id, content_type, text, caption, file_id, local_path, date = row
-    ts = datetime.fromtimestamp(date).strftime("%Y-%m-%d %H:%M:%S") if date else "неизвестно"
+    caption = f"📸 Сохранено по реплаю (ID: {target_id})"
+    ok = await send_media_to_owner(content_type, file_id, local_path, caption)
 
-    report = (
-        f"📌 *Сохранено по реплаю*\n"
-        f"От: {sender_name} (ID: {sender_id})\n"
-        f"Время: {ts}\n"
-        f"Тип: {content_type}\n"
-    )
-    if text:
-        report += f"\n{text}"
-    if caption:
-        report += f"\n{caption}"
-
-    await bot.send_message(OWNER_ID, report, parse_mode="Markdown")
-
-    if content_type in ("photo", "video", "voice", "video_note", "animation", "document", "audio"):
-        ok = await send_media_to_owner(content_type, file_id, local_path, caption=f"📎 ID: {message_id}")
-        if not ok:
-            await bot.send_message(OWNER_ID, "⚠️ Медиа не удалось скачать (возможно, уже сгорело).")
+    if not ok:
+        await bot.send_message(OWNER_ID, f"⚠️ Медиа не удалось скачать (возможно, уже сгорело).")
 
 
 # 3. Удаление сообщений
