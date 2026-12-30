@@ -1,333 +1,278 @@
 import asyncio
-import io
+import logging
 import os
 import sqlite3
 import time
-from datetime import datetime
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+from uuid import uuid4
 
-from aiogram import Bot, Dispatcher, Router
-from aiogram.types import Message, BusinessMessagesDeleted, BufferedInputFile
-from dotenv import load_dotenv
+from aiogram import Bot
+from aiogram.exceptions import (TelegramAPIError, TelegramBadRequest,
+                                TelegramForbiddenError, TelegramRetryAfter,
+                                TelegramUnauthorizedError, TelegramConflictError)
+from aiogram.types import FSInputFile, MessageEntity
 
-load_dotenv()
-
-BOT_TOKEN = os.getenv("BOT_TOKEN")
-OWNER_ID = int(os.getenv("OWNER_ID"))
-
-bot = Bot(token=BOT_TOKEN)
-dp = Dispatcher()
-router = Router()
-dp.include_router(router)
-
-DB_PATH = "messages.db"
-MEDIA_DIR = "media"
-os.makedirs(MEDIA_DIR, exist_ok=True)
+ROOT = Path(__file__).resolve().parent
+TYPES = {"photo": ".jpg", "video": ".mp4", "voice": ".ogg",
+         "video_note": ".mp4", "animation": ".mp4", "document": ".bin",
+         "audio": ".mp3", "sticker": ".webp"}
+UPDATES = ["message", "business_connection", "business_message",
+           "edited_business_message", "deleted_business_messages"]
 
 
-# ---------- БАЗА ----------
-
-def init_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS messages (
-            business_connection_id TEXT,
-            chat_id INTEGER,
-            message_id INTEGER,
-            sender_name TEXT,
-            sender_id INTEGER,
-            content_type TEXT,
-            text TEXT,
-            caption TEXT,
-            file_id TEXT,
-            local_path TEXT,
-            reply_to_message_id INTEGER,
-            is_ephemeral INTEGER DEFAULT 0,
-            date INTEGER,
-            PRIMARY KEY (business_connection_id, chat_id, message_id)
-        )
+def setup(db, owner):
+    db.row_factory = sqlite3.Row
+    db.executescript("""
+        PRAGMA journal_mode=WAL;
+        CREATE TABLE IF NOT EXISTS archive_owner(id INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS processed(uid INTEGER PRIMARY KEY);
+        CREATE TABLE IF NOT EXISTS versions(
+            id INTEGER PRIMARY KEY, conn TEXT, chat INTEGER, mid INTEGER,
+            sender TEXT, author INTEGER, kind TEXT, body TEXT, fid TEXT,
+            path TEXT, spoiler INTEGER, stamp INTEGER, reply INTEGER, hidden INTEGER DEFAULT 0);
+        CREATE INDEX IF NOT EXISTS lookup ON versions(conn,chat,mid,id);
+        CREATE TABLE IF NOT EXISTS jobs(
+            id INTEGER PRIMARY KEY, action TEXT, body TEXT, version INTEGER,
+            attempts INTEGER DEFAULT 0, due REAL DEFAULT 0);
     """)
-    cols = [r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()]
-    if "local_path" not in cols:
-        conn.execute("ALTER TABLE messages ADD COLUMN local_path TEXT")
-    if "reply_to_message_id" not in cols:
-        conn.execute("ALTER TABLE messages ADD COLUMN reply_to_message_id INTEGER")
-    if "is_ephemeral" not in cols:
-        conn.execute("ALTER TABLE messages ADD COLUMN is_ephemeral INTEGER DEFAULT 0")
-    conn.commit()
-    conn.close()
+    with db:
+        old = db.execute("SELECT id FROM archive_owner").fetchone()
+        if old and old[0] != owner:
+            raise ValueError("OWNER_ID отличается от владельца архива")
+        db.execute("INSERT OR IGNORE INTO archive_owner VALUES (?)", (owner,))
+        cols = {r[1] for r in db.execute("PRAGMA table_info(messages)")}
+        if cols and not old:
+            path = "local_path" if "local_path" in cols else "NULL"
+            flag = "is_ephemeral" if "is_ephemeral" in cols else "0"
+            db.execute(f"""
+                INSERT INTO versions(conn,chat,mid,sender,author,kind,body,fid,path,spoiler,stamp)
+                SELECT business_connection_id,chat_id,message_id,sender_name,sender_id,
+                       content_type,coalesce(text,caption,''),file_id,{path},{flag},date
+                FROM messages
+            """)
 
 
-def save_message_db(
-    business_connection_id, chat_id, message_id, sender_name, sender_id,
-    content_type, text, caption, file_id, local_path, reply_to_message_id, is_ephemeral, date
-):
-    conn = sqlite3.connect(DB_PATH)
-    conn.execute("""
-        INSERT OR REPLACE INTO messages
-        (business_connection_id, chat_id, message_id, sender_name, sender_id,
-         content_type, text, caption, file_id, local_path, reply_to_message_id, is_ephemeral, date)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    """, (
-        business_connection_id, chat_id, message_id, sender_name, sender_id,
-        content_type, text, caption, file_id, local_path, reply_to_message_id, is_ephemeral, date
-    ))
-    conn.commit()
-    conn.close()
+class Archive:
+    def __init__(self, db, owner, media):
+        setup(db, owner)
+        self.db, self.owner, self.media = db, owner, media
+        media.mkdir(parents=True, exist_ok=True)
+        self.connections = {}
 
+    def latest(self, conn, chat, mid):
+        return self.db.execute(
+            "SELECT * FROM versions WHERE conn=? AND chat=? AND mid=? ORDER BY id DESC LIMIT 1",
+            (conn, chat, mid)).fetchone()
 
-def get_message_by_id(business_connection_id, chat_id, message_id):
-    conn = sqlite3.connect(DB_PATH)
-    row = conn.execute("""
-        SELECT message_id, sender_name, sender_id, content_type, text, caption,
-               file_id, local_path, is_ephemeral, date
-        FROM messages
-        WHERE business_connection_id = ? AND chat_id = ? AND message_id = ?
-    """, (business_connection_id, chat_id, message_id)).fetchone()
-    conn.close()
-    return row
+    def queue(self, action, body="", version=None):
+        self.db.execute("INSERT INTO jobs(action,body,version) VALUES (?,?,?)",
+                        (action, body, version))
 
+    def notify(self, body, hidden=False):
+        for start in range(0, len(body), 2000):
+            self.queue("hidden" if hidden else "text", body[start:start+2000])
 
-def get_messages_batch(business_connection_id, chat_id, ids):
-    conn = sqlite3.connect(DB_PATH)
-    placeholders = ",".join("?" * len(ids))
-    rows = conn.execute(f"""
-        SELECT message_id, sender_name, sender_id, content_type, text, caption,
-               file_id, local_path, is_ephemeral, date
-        FROM messages
-        WHERE business_connection_id = ? AND chat_id = ? AND message_id IN ({placeholders})
-    """, [business_connection_id, chat_id] + ids).fetchall()
-    conn.close()
-    return rows
+    def report(self, title, row):
+        stamp = datetime.fromtimestamp(row["stamp"] or 0, timezone.utc)
+        self.notify(f"{title}\nЧат {row['chat']} · №{row['mid']}\n"
+                    f"От {row['sender']} ({row['author']})\n"
+                    f"Отправлено {stamp:%d.%m.%Y %H:%M:%S} UTC · {row['kind']}\n"
+                    f"{'' if row['hidden'] else row['body'] or ''}")
+        if row["hidden"]:
+            self.notify(row["body"], hidden=True)
+        if row["fid"] or row["path"]:
+            self.queue("send", f"{title} · №{row['mid']}", row["id"])
 
-
-# ---------- МЕДИА ----------
-
-def extract_media(msg: Message):
-    if msg.photo:
-        return msg.photo[-1].file_id, "photo"
-    if msg.video:
-        return msg.video.file_id, "video"
-    if msg.voice:
-        return msg.voice.file_id, "voice"
-    if msg.video_note:
-        return msg.video_note.file_id, "video_note"
-    if msg.animation:
-        return msg.animation.file_id, "animation"
-    if msg.document:
-        return msg.document.file_id, "document"
-    if msg.audio:
-        return msg.audio.file_id, "audio"
-    return None, None
-
-
-async def download_bytes(file_id) -> bytes | None:
-    try:
-        file = await bot.get_file(file_id)
-        buf = io.BytesIO()
-        await bot.download_file(file.file_path, buf)
-        buf.seek(0)
-        return buf.read()
-    except Exception as e:
-        print(f"[download_bytes] error: {e}")
-        return None
-
-
-async def send_bytes_to_owner(content_type, data: bytes, caption: str):
-    try:
-        if content_type == "photo":
-            await bot.send_photo(OWNER_ID, BufferedInputFile(data, filename="photo.jpg"), caption=caption)
-        elif content_type == "video":
-            await bot.send_video(OWNER_ID, BufferedInputFile(data, filename="video.mp4"), caption=caption)
-        elif content_type == "voice":
-            await bot.send_voice(OWNER_ID, BufferedInputFile(data, filename="voice.ogg"), caption=caption)
-        elif content_type == "video_note":
-            await bot.send_video_note(OWNER_ID, BufferedInputFile(data, filename="video_note.mp4"))
-        elif content_type == "animation":
-            await bot.send_animation(OWNER_ID, BufferedInputFile(data, filename="animation.mp4"), caption=caption)
-        elif content_type == "document":
-            await bot.send_document(OWNER_ID, BufferedInputFile(data, filename="document.bin"), caption=caption)
-        elif content_type == "audio":
-            await bot.send_audio(OWNER_ID, BufferedInputFile(data, filename="audio.mp3"), caption=caption)
-        else:
-            await bot.send_message(OWNER_ID, caption)
-        return True
-    except Exception as e:
-        print(f"[send_bytes_to_owner] error: {e}")
-        return False
-
-
-async def send_media_to_owner(content_type, file_id, local_path, caption):
-    """Сначала пробует байты, потом локальный файл, потом file_id."""
-    if file_id:
-        data = await download_bytes(file_id)
-        if data:
-            return await send_bytes_to_owner(content_type, data, caption)
-
-    if local_path and os.path.exists(local_path):
-        try:
-            with open(local_path, "rb") as f:
-                data = f.read()
-            return await send_bytes_to_owner(content_type, data, caption)
-        except Exception as e:
-            print(f"[send_media_to_owner] local error: {e}")
-
-    if file_id:
-        try:
-            if content_type == "photo":
-                await bot.send_photo(OWNER_ID, file_id, caption=caption)
-            elif content_type == "video":
-                await bot.send_video(OWNER_ID, file_id, caption=caption)
-            elif content_type == "voice":
-                await bot.send_voice(OWNER_ID, file_id, caption=caption)
-            elif content_type == "video_note":
-                await bot.send_video_note(OWNER_ID, file_id)
-            elif content_type == "animation":
-                await bot.send_animation(OWNER_ID, file_id, caption=caption)
-            elif content_type == "document":
-                await bot.send_document(OWNER_ID, file_id, caption=caption)
-            elif content_type == "audio":
-                await bot.send_audio(OWNER_ID, file_id, caption=caption)
+    def save(self, msg, edited):
+        key = msg.business_connection_id, msg.chat.id, msg.message_id
+        previous = self.latest(*key)
+        kind = msg.content_type.value
+        media = next((name for name in TYPES if getattr(msg, name, None)), None)
+        item = msg.photo[-1] if msg.photo else getattr(msg, media or "_missing", None)
+        fid = item.file_id if item else None
+        sender = msg.from_user
+        reply = msg.reply_to_message
+        spoiler = bool(msg.has_media_spoiler)
+        body = msg.text or msg.caption or ""
+        hidden = any(e.type == "spoiler" for e in (msg.entities or msg.caption_entities or []))
+        if msg.has_protected_content:
+            body, fid, spoiler, hidden = "🔒 Пересылка запрещена", None, False, False
+        kind = media or kind
+        if edited and previous and (body, fid, kind, spoiler, hidden) == tuple(
+                previous[k] for k in ("body", "fid", "kind", "spoiler", "hidden")):
+            return
+        path = None
+        if fid:
+            suffix = Path(getattr(item, "file_name", None) or "").suffix
+            if not suffix[1:].isalnum() or len(suffix) > 12:
+                suffix = TYPES[kind]
+            path = str(self.media / (uuid4().hex + suffix))
+        vid = self.db.execute("""
+            INSERT INTO versions(conn,chat,mid,sender,author,kind,body,fid,path,spoiler,stamp,reply,hidden)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+            (*key, sender.full_name if sender else "Неизвестно",
+             sender.id if sender else 0, kind, body, fid, path, spoiler,
+             int(msg.date.timestamp()), reply.message_id if reply else None, hidden)).lastrowid
+        if fid:
+            self.queue("download", version=vid)
+        if edited:
+            if previous:
+                self.report("✏️ До правки", previous)
             else:
-                return False
-            return True
-        except Exception as e:
-            print(f"[send_media_to_owner] file_id error: {e}")
-            return False
+                self.notify("✏️ Исходной версии нет в архиве")
+            self.report("После правки", self.latest(*key))
+        elif hidden:
+            self.report("🙈 Спойлер", self.latest(*key))
+        elif spoiler and fid:
+            self.report("🙈 Медиа под спойлером", self.latest(*key))
+        if not edited and reply and sender and sender.id == self.owner:
+            target = self.latest(*key[:2], reply.message_id)
+            if target and (target["spoiler"] or target["hidden"]) and not reply.has_protected_content:
+                self.report("↩️ По вашему ответу", target)
 
-    return False
+    async def handle(self, bot, update):
+        uid = update.update_id
+        if self.db.execute("SELECT 1 FROM processed WHERE uid=?", (uid,)).fetchone():
+            return
+        connection = update.business_connection
+        event = (update.business_message or update.edited_business_message
+                 or update.deleted_business_messages)
+        if connection:
+            self.connections[connection.id] = connection
+        elif event:
+            cid = event.business_connection_id
+            if not cid:
+                return
+            if cid not in self.connections:
+                try:
+                    self.connections[cid] = await bot.get_business_connection(cid)
+                except (TelegramBadRequest, TelegramForbiddenError):
+                    logging.warning("Нет доступа к подключению для события %s", uid)
+                    return
+            current = self.connections[cid]
+            if current.user.id != self.owner or not current.is_enabled:
+                return
+        with self.db:
+            self.db.execute("INSERT INTO processed VALUES (?)", (uid,))
+            if connection and connection.user.id == self.owner:
+                self.notify("✅ Подключено" if connection.is_enabled else "Подключение отключено")
+            elif update.deleted_business_messages:
+                for mid in dict.fromkeys(event.message_ids):
+                    row = self.latest(cid, event.chat.id, mid)
+                    if row:
+                        self.report("🗑 Удалено", row)
+                    else:
+                        self.notify(f"🗑 Чат {event.chat.id} · №{mid} удалено. В архиве нет.")
+            elif event:
+                self.save(event, bool(update.edited_business_message))
+            elif update.message and update.message.chat.id == self.owner:
+                if update.message.text in ("/start", "/status"):
+                    total = self.db.execute("SELECT count(*) FROM versions").fetchone()[0]
+                    self.notify(f"Бот работает. Версий в архиве — {total}.")
 
+    async def perform(self, bot, job):
+        if job["action"] in ("text", "hidden"):
+            entities = None
+            if job["action"] == "hidden":
+                length = len(job["body"].encode("utf-16-le")) // 2
+                entities = [MessageEntity(type="spoiler", offset=0, length=length)]
+            await bot.send_message(self.owner, job["body"], entities=entities,
+                                   disable_web_page_preview=True)
+            return
+        row = self.db.execute("SELECT * FROM versions WHERE id=?", (job["version"],)).fetchone()
+        path = Path(row["path"]).resolve() if row["path"] else None
+        if path and not path.is_relative_to(self.media.resolve()):
+            path = None
+        if job["action"] == "download":
+            temp = path.with_suffix(".part")
+            try:
+                await bot.download(row["fid"], destination=temp, timeout=90)
+                temp.replace(path)
+            finally:
+                temp.unlink(missing_ok=True)
+            return
+        kind = row["kind"]
+        if kind not in TYPES:
+            raise ValueError("Неизвестный тип")
+        send = getattr(bot, "send_" + kind)
+        options = {} if kind in ("video_note", "sticker") else {"caption": job["body"]}
+        if row["spoiler"] and kind in ("photo", "video", "animation"):
+            options["has_spoiler"] = True
+        if row["fid"]:
+            try:
+                await send(self.owner, row["fid"], **options)
+                return
+            except TelegramBadRequest:
+                if not path or not path.is_file():
+                    raise
+        if not path or not path.is_file():
+            raise FileNotFoundError
+        await send(self.owner, FSInputFile(path), **options)
 
-# ---------- ОБРАБОТЧИКИ ----------
+    async def worker(self, bot, download):
+        while True:
+            job = self.db.execute("""SELECT * FROM jobs
+                WHERE (action='download')=? AND due<=? ORDER BY id LIMIT 1""",
+                (download, time.time())).fetchone()
+            if not job:
+                await asyncio.sleep(.4)
+                continue
+            try:
+                await self.perform(bot, job)
+            except TelegramRetryAfter as exc:
+                await asyncio.sleep(exc.retry_after + 1)
+                continue
+            except TelegramUnauthorizedError:
+                raise
+            except Exception as exc:
+                logging.warning("Задание %s, %s", job["id"], type(exc).__name__)
+                if job["attempts"] < 4 and not (download and isinstance(exc, TelegramBadRequest)):
+                    with self.db:
+                        self.db.execute("UPDATE jobs SET attempts=attempts+1,due=? WHERE id=?",
+                                        (time.time()+3**(job["attempts"]+1), job["id"]))
+                    continue
+                if job["action"] == "send":
+                    self.notify(f"⚠️ Вложение недоступно. {job['body']}")
+            with self.db:
+                self.db.execute("DELETE FROM jobs WHERE id=?", (job["id"],))
+            if not download:
+                await asyncio.sleep(1.05)
 
-@router.business_message()
-async def handle_business_message(msg: Message):
-    if not msg.business_connection_id:
-        return
+    async def poll(self, bot):
+        offset = None
+        while True:
+            try:
+                updates = await bot.get_updates(offset=offset, timeout=25, allowed_updates=UPDATES)
+                for update in updates:
+                    await self.handle(bot, update)
+                    offset = update.update_id + 1
+            except (TelegramUnauthorizedError, TelegramConflictError):
+                raise
+            except TelegramRetryAfter as exc:
+                await asyncio.sleep(exc.retry_after + 1)
+            except TelegramAPIError as exc:
+                logging.warning("Ошибка Telegram %s", type(exc).__name__)
+                await asyncio.sleep(5)
 
-    sender = msg.from_user
-    sender_name = sender.full_name if sender else "Неизвестно"
-    sender_id = sender.id if sender else 0
-
-    file_id, content_type = extract_media(msg)
-
-    is_protected = bool(getattr(msg, "has_protected_content", False))
-    is_spoiler = bool(getattr(msg, "has_media_spoiler", False))
-    is_ephemeral = 1 if (is_protected or is_spoiler) else 0
-
-    local_path = None
-    if file_id and content_type:
-        data = await download_bytes(file_id)
-        if data:
-            ext = {
-                "photo": "jpg", "video": "mp4", "voice": "ogg",
-                "video_note": "mp4", "animation": "mp4",
-                "document": "bin", "audio": "mp3",
-            }.get(content_type, "bin")
-            local_path = os.path.join(MEDIA_DIR, f"{msg.chat.id}_{msg.message_id}.{ext}")
-            with open(local_path, "wb") as f:
-                f.write(data)
-
-    reply_to_id = msg.reply_to_message.message_id if msg.reply_to_message else None
-
-    print(f"[business_message] id={msg.message_id} type={content_type} protected={is_protected} "
-          f"spoiler={is_spoiler} saved={'yes' if local_path else 'no'} reply_to={reply_to_id}")
-
-    save_message_db(
-        business_connection_id=msg.business_connection_id,
-        chat_id=msg.chat.id,
-        message_id=msg.message_id,
-        sender_name=sender_name,
-        sender_id=sender_id,
-        content_type=content_type or (msg.content_type.value if msg.content_type else "text"),
-        text=msg.text,
-        caption=msg.caption,
-        file_id=file_id,
-        local_path=local_path,
-        reply_to_message_id=reply_to_id,
-        is_ephemeral=is_ephemeral,
-        date=int(msg.date.timestamp()) if msg.date else int(time.time()),
-    )
-
-    # Защищённое/скрытое медиа — сразу перезаливаем в ЛС владельцу
-    if is_ephemeral and (local_path or file_id) and content_type in (
-        "photo", "video", "voice", "video_note", "animation", "document", "audio"
-    ):
-        caption = f"🔒 Защищённое медиа (ID: {msg.message_id})"
-        if msg.caption:
-            caption += f"\n{msg.caption}"
-        ok = await send_media_to_owner(content_type, file_id, local_path, caption)
-        if not ok:
-            await bot.send_message(OWNER_ID, f"⚠️ Не удалось перезалить (ID: {msg.message_id})")
-
-    if msg.reply_to_message:
-        await process_reply(msg)
-
-
-async def process_reply(msg: Message):
-    replied = msg.reply_to_message
-    if not replied:
-        return
-
-    target_id = replied.message_id
-    row = get_message_by_id(msg.business_connection_id, msg.chat.id, target_id)
-
-    if not row:
-        print(f"[reply] row not found for {target_id}, skip")
-        return
-
-    _, _, _, db_type, text, caption, db_file_id, db_local_path, is_ephemeral, _ = row
-
-    if not is_ephemeral:
-        print(f"[reply] id={target_id} не временное, пропускаем")
-        return
-
-    ok = await send_media_to_owner(db_type, db_file_id, db_local_path, f"📸 По реплаю (ID: {target_id})")
-    if not ok:
-        await bot.send_message(OWNER_ID, f"⚠️ Не удалось отправить (ID: {target_id})")
-
-
-@router.deleted_business_messages()
-async def handle_deleted(event: BusinessMessagesDeleted):
-    conn_id = event.business_connection_id
-    chat_id = event.chat.id
-    ids = event.message_ids
-
-    rows = get_messages_batch(conn_id, chat_id, ids)
-
-    if not rows:
-        await bot.send_message(
-            OWNER_ID,
-            f"⚠️ Удаление, но в базе нет.\nchat_id: {chat_id}\nids: {ids}"
-        )
-        return
-
-    for row in rows:
-        message_id, sender_name, sender_id, content_type, text, caption, file_id, local_path, is_ephemeral, date = row
-        ts = datetime.fromtimestamp(date).strftime("%Y-%m-%d %H:%M:%S") if date else "неизвестно"
-        report = f"🗑 *Удалено*\nОт: {sender_name}\nВремя: {ts}\nТип: {content_type}\n"
-        if text:
-            report += f"\n{text}"
-        if caption:
-            report += f"\n{caption}"
-        await bot.send_message(OWNER_ID, report, parse_mode="Markdown")
-        if content_type in ("photo", "video", "voice", "video_note", "animation", "document", "audio"):
-            await send_media_to_owner(content_type, file_id, local_path, caption=f"📎 ID: {message_id}")
-
-
-# ---------- ЗАПУСК ----------
 
 async def main():
-    init_db()
-    await dp.start_polling(
-        bot,
-        allowed_updates=[
-            "message",
-            "business_connection",
-            "business_message",
-            "edited_business_message",
-            "deleted_business_messages",
-        ],
-    )
+    os.chdir(ROOT)
+    os.umask(0o077)
+    token = os.getenv("BOT_TOKEN", "").strip()
+    owner = os.getenv("OWNER_ID", "").strip()
+    if not token or not owner.isdecimal() or int(owner) <= 0:
+        raise SystemExit("Задайте переменные окружения BOT_TOKEN и OWNER_ID (числовой ID)")
+    with closing(sqlite3.connect("messages.db")) as db:
+        archive = Archive(db, int(owner), Path("media"))
+        async with Bot(token) as bot:
+            if (await bot.get_webhook_info()).url:
+                raise SystemExit("Для polling нужно отключить активный webhook")
+            async with asyncio.TaskGroup() as group:
+                group.create_task(archive.poll(bot))
+                for download in (True, False):
+                    group.create_task(archive.worker(bot, download))
 
 
 if __name__ == "__main__":
