@@ -4,7 +4,7 @@ import sqlite3
 import time
 from datetime import datetime
 
-from aiogram import Bot, Dispatcher, Router, F
+from aiogram import Bot, Dispatcher, Router
 from aiogram.types import Message, BusinessMessagesDeleted, ReplyParameters
 from dotenv import load_dotenv
 
@@ -187,6 +187,8 @@ async def handle_business_message(msg: Message):
 
     reply_to_id = msg.reply_to_message.message_id if msg.reply_to_message else None
 
+    print(f"[business_message] id={msg.message_id} text={msg.text!r} content={content_type} reply_to={reply_to_id}")
+
     save_message_db(
         business_connection_id=msg.business_connection_id,
         chat_id=msg.chat.id,
@@ -202,50 +204,36 @@ async def handle_business_message(msg: Message):
         date=int(msg.date.timestamp()) if msg.date else int(time.time()),
     )
 
+    # 2. Если это ответ (reply) — пытаемся сохранить и отправить медиа
+    if msg.reply_to_message:
+        await process_reply(msg)
 
-# 2. Реплай на любое сообщение → пытаемся достать и отправить медиа
-@router.business_message(F.reply_to_message)
-async def handle_reply_to_save(msg: Message):
-    if not msg.business_connection_id:
-        return
 
+async def process_reply(msg: Message):
     replied = msg.reply_to_message
     if not replied:
         return
 
     target_id = replied.message_id
-    file_id = None
-    content_type = None
+    file_id, content_type = extract_media(replied)
     local_path = None
 
-    # Сначала пробуем достать из reply_to_message напрямую (может сработать для view-once до открытия)
-    if replied:
-        file_id, content_type = extract_media(replied)
-        if file_id:
-            print(f"[reply] file found in reply_to_message: {content_type}")
+    print(f"[reply] target_id={target_id} direct_file={content_type}")
 
-    # Если не получилось — ищем в БД
-    if not file_id:
-        row = get_message_by_id(msg.business_connection_id, msg.chat.id, target_id)
-        if row:
-            message_id, sender_name, sender_id, content_type, text, caption, file_id, local_path, date = row
-            print(f"[reply] file found in DB: {content_type}")
-        else:
-            await bot.send_message(
-                OWNER_ID,
-                f"⚠️ Вы ответили на сообщение (ID: {target_id}), но в базе его нет.\n"
-                f"Возможно, оно было отправлено до запуска бота или уже удалено."
-            )
-            return
+    row = get_message_by_id(msg.business_connection_id, msg.chat.id, target_id)
+    if row:
+        _, _, _, db_type, text, caption, db_file_id, db_local_path, date = row
+        if not file_id:
+            file_id, content_type = db_file_id, db_type
+        local_path = db_local_path
+        print(f"[reply] db row found: type={db_type} local={db_local_path}")
     else:
-        row = get_message_by_id(msg.business_connection_id, msg.chat.id, target_id)
-        if row:
-            _, _, _, _, _, _, _, local_path, _ = row
+        print(f"[reply] db row NOT found for {target_id}")
 
     if not file_id and not local_path:
         await bot.send_message(
             OWNER_ID,
-            f"📌 Вы ответили на сообщение (ID: {target_id}), но в нём нет медиа."
+            f"📌 Вы ответили на сообщение (ID: {target_id}), но медиа в нём нет или оно не найдено."
         )
         return
 
@@ -299,14 +287,14 @@ async def handle_deleted(event: BusinessMessagesDeleted):
 async def main():
     init_db()
     await dp.start_polling(
-    bot,
-    allowed_updates=[
-        "message",
-        "business_connection",
-        "business_message",
-        "edited_business_message",
-        "deleted_business_messages",
-    ],
+        bot,
+        allowed_updates=[
+            "message",
+            "business_connection",
+            "business_message",
+            "edited_business_message",
+            "deleted_business_messages",
+        ],
     )
 
 
