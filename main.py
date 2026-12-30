@@ -23,6 +23,8 @@ MEDIA_DIR = "media"
 os.makedirs(MEDIA_DIR, exist_ok=True)
 
 
+# ---------- БАЗА ----------
+
 def init_db():
     conn = sqlite3.connect(DB_PATH)
     conn.execute("""
@@ -44,14 +46,12 @@ def init_db():
         )
     """)
     cols = [r[1] for r in conn.execute("PRAGMA table_info(messages)").fetchall()]
-    for col in ("local_path", "reply_to_message_id", "is_ephemeral"):
-        if col not in cols:
-            if col == "local_path":
-                conn.execute("ALTER TABLE messages ADD COLUMN local_path TEXT")
-            elif col == "reply_to_message_id":
-                conn.execute("ALTER TABLE messages ADD COLUMN reply_to_message_id INTEGER")
-            else:
-                conn.execute("ALTER TABLE messages ADD COLUMN is_ephemeral INTEGER DEFAULT 0")
+    if "local_path" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN local_path TEXT")
+    if "reply_to_message_id" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN reply_to_message_id INTEGER")
+    if "is_ephemeral" not in cols:
+        conn.execute("ALTER TABLE messages ADD COLUMN is_ephemeral INTEGER DEFAULT 0")
     conn.commit()
     conn.close()
 
@@ -98,6 +98,8 @@ def get_messages_batch(business_connection_id, chat_id, ids):
     conn.close()
     return rows
 
+
+# ---------- МЕДИА ----------
 
 def extract_media(msg: Message):
     if msg.photo:
@@ -168,15 +170,7 @@ async def send_media_to_owner(content_type, file_id, local_path, caption):
         return False
 
 
-def is_ephemeral_message(msg: Message, file_id) -> int:
-    if getattr(msg, "has_protected_content", False):
-        return 1
-    if getattr(msg, "has_media_spoiler", False):
-        return 1
-    if msg.content_type and msg.content_type.value in ("photo", "video", "video_note", "animation") and not file_id:
-        return 1
-    return 0
-
+# ---------- ОБРАБОТЧИКИ ----------
 
 @router.business_message()
 async def handle_business_message(msg: Message):
@@ -188,17 +182,20 @@ async def handle_business_message(msg: Message):
     sender_id = sender.id if sender else 0
 
     file_id, content_type = extract_media(msg)
-    ephemeral = is_ephemeral_message(msg, file_id)
+
+    is_protected = bool(getattr(msg, "has_protected_content", False))
+    is_spoiler = bool(getattr(msg, "has_media_spoiler", False))
+    is_ephemeral = 1 if (is_protected or is_spoiler) else 0
 
     local_path = None
     if file_id and content_type:
+        # Скачиваем сразу при получении — как SaveMod
         local_path = await download_media(file_id, msg.chat.id, msg.message_id, content_type)
 
     reply_to_id = msg.reply_to_message.message_id if msg.reply_to_message else None
 
-    print(f"[business_message] id={msg.message_id} type={content_type or msg.content_type} "
-          f"ephemeral={ephemeral} file_id={'yes' if file_id else 'no'} local={'yes' if local_path else 'no'} "
-          f"reply_to={reply_to_id}")
+    print(f"[business_message] id={msg.message_id} type={content_type} protected={is_protected} "
+          f"spoiler={is_spoiler} local={'yes' if local_path else 'no'} reply_to={reply_to_id}")
 
     save_message_db(
         business_connection_id=msg.business_connection_id,
@@ -212,10 +209,22 @@ async def handle_business_message(msg: Message):
         file_id=file_id,
         local_path=local_path,
         reply_to_message_id=reply_to_id,
-        is_ephemeral=ephemeral,
+        is_ephemeral=is_ephemeral,
         date=int(msg.date.timestamp()) if msg.date else int(time.time()),
     )
 
+    # Если защищённое/скрытое медиа — сразу перезаливаем в ЛС владельцу
+    if is_ephemeral and (file_id or local_path) and content_type in (
+        "photo", "video", "voice", "video_note", "animation", "document", "audio"
+    ):
+        caption = f"🔒 Защищённое/скрытое медиа (ID: {msg.message_id})"
+        if msg.caption:
+            caption += f"\n{msg.caption}"
+        ok = await send_media_to_owner(content_type, file_id, local_path, caption)
+        if not ok:
+            await bot.send_message(OWNER_ID, f"⚠️ Не удалось перезалить защищённое медиа (ID: {msg.message_id})")
+
+    # Обработка реплая (если это ответ)
     if msg.reply_to_message:
         await process_reply(msg)
 
@@ -226,24 +235,22 @@ async def process_reply(msg: Message):
         return
 
     target_id = replied.message_id
-
     row = get_message_by_id(msg.business_connection_id, msg.chat.id, target_id)
+
     if not row:
         print(f"[reply] row not found for {target_id}, skip")
         return
 
     _, _, _, db_type, text, caption, db_file_id, db_local_path, is_ephemeral, _ = row
 
-    # Только временные сообщения
     if not is_ephemeral:
         print(f"[reply] id={target_id} не временное, пропускаем")
         return
 
-    # Берём локальную копию (как SaveMod), если нет — file_id
     if db_local_path and os.path.exists(db_local_path):
-        ok = await send_media_to_owner(db_type, None, db_local_path, f"📸 Временное сохранено (ID: {target_id})")
+        ok = await send_media_to_owner(db_type, None, db_local_path, f"📸 Сохранено по реплаю (ID: {target_id})")
     elif db_file_id:
-        ok = await send_media_to_owner(db_type, db_file_id, None, f"📸 Временное сохранено (ID: {target_id})")
+        ok = await send_media_to_owner(db_type, db_file_id, None, f"📸 Сохранено по реплаю (ID: {target_id})")
     else:
         await bot.send_message(OWNER_ID, f"⚠️ Временное сообщение (ID: {target_id}), но файл недоступен.")
         return
@@ -287,6 +294,8 @@ async def handle_deleted(event: BusinessMessagesDeleted):
         if content_type in ("photo", "video", "voice", "video_note", "animation", "document", "audio"):
             await send_media_to_owner(content_type, file_id, local_path, caption=f"📎 ID: {message_id}")
 
+
+# ---------- ЗАПУСК ----------
 
 async def main():
     init_db()
