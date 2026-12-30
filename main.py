@@ -298,7 +298,16 @@ async def handle_deleted(event: BusinessMessagesDeleted):
 
 async def main():
     init_db()
-    await dp.start_polling(bot)
+    await dp.start_polling(
+    bot,
+    allowed_updates=[
+        "message",
+        "business_connection",
+        "business_message",
+        "edited_business_message",
+        "deleted_business_messages",
+    ],
+    )
 
 
 if __name__ == "__main__":
